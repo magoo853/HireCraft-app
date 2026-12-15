@@ -32,7 +32,12 @@ const fixturesDir = path.join(here, "fixtures");
 /* Compile lib/parse.ts + lib/parse-file.ts (+ their imports) with the
  * project's own tsc into a throwaway dir and load the CommonJS output.
  * File ingestion (parseFile / extractPdfText) lives in parse-file.ts
- * since the Cycle 15 bundle split; its exports are merged into `mod`. */
+ * since the Cycle 15 bundle split; its exports are merged into `mod`.
+ * lib/contact.ts, lib/fallback.ts and lib/resume-sync.ts are compiled
+ * and merged in too, so the shared phone detector, the ATS scorer /
+ * simulator, and the rewrite sync are regression-tested alongside the
+ * parser (they previously had no coverage, which is how the Score
+ * phone regex drifted from the parser's). */
 function buildParser() {
   const out = mkdtempSync(path.join(tmpdir(), "hc-parse-build-"));
   const tsc = path.join(root, "node_modules", "typescript", "bin", "tsc");
@@ -42,6 +47,9 @@ function buildParser() {
       tsc,
       path.join(root, "lib", "parse.ts"),
       path.join(root, "lib", "parse-file.ts"),
+      path.join(root, "lib", "contact.ts"),
+      path.join(root, "lib", "fallback.ts"),
+      path.join(root, "lib", "resume-sync.ts"),
       "--outDir", out,
       "--module", "commonjs",
       "--target", "es2021",
@@ -54,6 +62,9 @@ function buildParser() {
   const require = createRequire(import.meta.url);
   const mod = require(path.join(out, "parse.js"));
   Object.assign(mod, require(path.join(out, "parse-file.js")));
+  Object.assign(mod, require(path.join(out, "contact.js")));
+  Object.assign(mod, require(path.join(out, "fallback.js")));
+  Object.assign(mod, require(path.join(out, "resume-sync.js")));
   return { mod, out };
 }
 
@@ -806,6 +817,134 @@ const EXTRACTION_CASES = [
   },
 ];
 
+/* ---------------- contact / scoring / sync cases ----------------
+ * The Score page once carried its own phone regex (single separator
+ * char, no structured-field fallback) that diverged from the parser's
+ * tolerant one — real header numbers extracted by pdf.js with spaced
+ * separators ("706 - 436 - 9695") scored as "No phone found", and
+ * fixing the phone on the Resume tab could never clear the flag.
+ * These cases pin the shared detector, the scorer's fallbacks, and
+ * the rewrite sync's normalized rawText replacement. */
+
+const SPACED_PHONE_TEXT = [
+  "Tray Hicks",
+  "Hartwell, GA \u2022 706 - 436 - 9695 \u2022 tray@example.com \u2022 linkedin.com/in/trayhicks",
+  "PROFESSIONAL SUMMARY",
+  "Municipal leader with twenty years of service to Georgia cities.",
+  "EXPERIENCE",
+  "City Councilmember, City of Hartwell, Jan 2005 - Dec 2025",
+  "\u2022 Served five terms in municipal government",
+  "\u2022 Directed annual budget reviews for city departments",
+  "EDUCATION",
+  "Bachelor of Arts, University of Georgia, 1998",
+  "SKILLS",
+  "Municipal Governance, Budgeting, Public Speaking",
+].join("\n");
+
+const CONTACT_CASES = [
+  {
+    id: "phone-format-matrix",
+    title: "Phone detection — shared detector format matrix (lib/contact.ts)",
+    run(mod, a) {
+      const positives = [
+        ["spaced separators (the pdf.js artifact)", "Hartwell, GA \u2022 706 - 436 - 9695 \u2022 tray@trayhicks.com"],
+        ["en-dash separators", "Call 813\u2013555\u20131234 today"],
+        ["parenthesized area code", "(555) 210-8843"],
+        ["+1 prefix", "+1-813-555-1234"],
+        ["dot separators", "813.555.1234"],
+        ["extension form", "813-555-1234 ext. 89"],
+        ["bare digits", "8135551234"],
+      ];
+      for (const [label, text] of positives) {
+        a.check(`detects ${label}`, mod.hasPhoneInText(text), {
+          detail: `hasPhoneInText(${JSON.stringify(text)}) was false`,
+        });
+      }
+      a.check("rejects SSN-shaped 123-45-6789", !mod.hasPhoneInText("SSN 123-45-6789"));
+      a.check("rejects 7-digit 555-1234", !mod.hasPhoneInText("Call 555-1234"));
+      a.includes(
+        "findPhone returns the spaced number's digits",
+        mod.findPhone("706 - 436 - 9695").replace(/\D/g, ""),
+        "7064369695"
+      );
+    },
+  },
+  {
+    id: "score-phone-detection",
+    title: "Score — spaced phone in rawText scores as found; structured field is a fallback",
+    run(mod, a) {
+      const parsed = mod.textToStructured(SPACED_PHONE_TEXT);
+      a.includes("parser stores the compact phone", parsed.phone, "706-436-9695");
+      const scored = mod.scoreResume(parsed, "");
+      a.check(
+        "no 'No phone found' flag for the spaced phone",
+        !scored.flags.some((f) => f.title === "No phone found"),
+        { detail: `flags: ${JSON.stringify(scored.flags.map((f) => f.title))}` }
+      );
+
+      // Phone removed from rawText but present as the structured field
+      // (the Resume-tab edit path): the flag must clear and the 3
+      // contact points must be awarded.
+      const fieldOnly = { ...parsed, rawText: parsed.rawText.replace("706 - 436 - 9695", "") };
+      const scoredField = mod.scoreResume(fieldOnly, "");
+      a.check(
+        "structured-field phone clears the flag",
+        !scoredField.flags.some((f) => f.title === "No phone found")
+      );
+      const noPhone = { ...fieldOnly, phone: "" };
+      const scoredNone = mod.scoreResume(noPhone, "");
+      a.check(
+        "no phone anywhere raises the flag",
+        scoredNone.flags.some((f) => f.title === "No phone found")
+      );
+      a.eq(
+        "phone is worth exactly its 3 contact points",
+        scoredField.total - scoredNone.total,
+        3
+      );
+    },
+  },
+  {
+    id: "ats-sim-phone",
+    title: "ATS simulator — spaced phone is extracted",
+    run(mod, a) {
+      const sim = mod.atsSimulate(mod.textToStructured(SPACED_PHONE_TEXT));
+      const phoneRow = sim.extracted.find((e) => e.label === "Phone");
+      a.check("simulator finds the phone", !!phoneRow && phoneRow.found, {
+        detail: `extracted: ${JSON.stringify(sim.extracted)}`,
+      });
+      a.includes("simulator phone value carries the digits", phoneRow?.value.replace(/\D/g, ""), "7064369695");
+    },
+  },
+  {
+    id: "rewrite-rawtext-drift",
+    title: "Rewrite sync — curly-quote drift still lands the rewrite in rawText",
+    run(mod, a) {
+      const base = mod.textToStructured("Jane Doe\njane@example.com");
+      base.experience = [
+        {
+          title: "Analyst",
+          company: "Acme",
+          dates: "",
+          bullets: ["Improved the team's reporting speed by 40% across 3 regions"],
+        },
+      ];
+      base.rawText =
+        "Jane Doe\nEXPERIENCE\n\u2022 Improved the team's reporting speed by 40% across 3 regions";
+      // The AI echo: curly apostrophe, no bullet marker — exact byte
+      // inclusion in rawText fails, the normalized line match must win.
+      const original = "Improved the team\u2019s reporting speed by 40% across 3 regions";
+      const replacement = "Improved the team's reporting speed by 65% across 5 regions";
+      const out = mod.applyRewriteToResume(base, original, replacement);
+      a.check("rawText updated despite the drift", out.rawText.includes("65%"), {
+        detail: `rawText: ${JSON.stringify(out.rawText)}`,
+      });
+      a.check("bullet marker preserved in rawText", out.rawText.includes("\u2022 Improved"));
+      a.eq("structured bullet mirrored", out.experience[0]?.bullets[0], replacement);
+    },
+  },
+];
+
 /* ---------------- main ---------------- */
 
 async function main() {
@@ -842,9 +981,23 @@ async function main() {
       }
     }
 
+    for (const c of CONTACT_CASES) {
+      try {
+        c.run(mod, collector(results, c.id));
+      } catch (err) {
+        results.push({
+          fixture: c.id,
+          label: `contact case threw: ${err instanceof Error ? err.message : String(err)}`,
+          pass: false,
+          detail: "exception",
+        });
+      }
+    }
+
     const TITLES = [
       ...CASES.map((c) => ({ file: c.file, title: c.title })),
       ...EXTRACTION_CASES.map((c) => ({ file: c.id, title: c.title })),
+      ...CONTACT_CASES.map((c) => ({ file: c.id, title: c.title })),
     ];
     let lastFixture = "";
     for (const res of results) {

@@ -1,5 +1,6 @@
 import { StructuredResume, emptyResume } from "./types";
 import { MONTHS, DATE_RANGE_RE, DATE_OPEN_RE } from "./date-res";
+import { findPhone } from "./contact";
 
 /* Client-side resume structuring: extracted text -> structured resume.
  * File ingestion (PDF / DOCX / TXT -> text) lives in ./parse-file so tabs
@@ -200,9 +201,10 @@ export function textToStructured(text: string): StructuredResume {
   // Contact block: first ~6 lines
   const head = lines.slice(0, 8).join("\n");
   r.email = head.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? "";
-  // PDF extraction often spaces the separators ("706 - 436 - 9695");
-  // allow whitespace around them, then store the compact form.
-  r.phone = (head.match(/(\+?1[\s.-]*)?\(?\d{3}\)?[\s.-]*\d{3}[\s.-]*\d{4}/)?.[0] ?? "").replace(/\s*([-.])\s*/g, "$1");
+  // PDF extraction often spaces the separators ("706 - 436 - 9695") and
+  // exports swap in Unicode dashes; findPhone (lib/contact.ts) normalizes
+  // both. Store the compact form.
+  r.phone = findPhone(head).replace(/\s*([-.])\s*/g, "$1");
   r.linkedin = head.match(/(linkedin\.com\/[^\s)]+)/i)?.[0] ?? "";
   const locMatch = head.match(/\b([A-Z][a-z]+(?:[^\S\n]+[A-Z][a-z]+)?),[^\S\n]*([A-Z]{2})\b/);
   r.location = locMatch ? locMatch[0] : "";

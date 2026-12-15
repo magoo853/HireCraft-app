@@ -10,6 +10,7 @@ import {
   SummaryResult,
 } from "./types";
 import { deriveSkills, textToStructured, parseLinkedInProfile, isPdfJunkLine as isJunkLine } from "./parse";
+import { findPhone, hasPhoneInText } from "./contact";
 
 /* ------------------------------------------------------------------ */
 /* Shared language data                                                */
@@ -336,7 +337,18 @@ export function scoreResume(
   resume: StructuredResume,
   jobText: string
 ): ScoreResult {
-  const text = resume.rawText || "";
+  const rawText = resume.rawText || "";
+  // Defense in depth: a structured bullet that never landed in rawText
+  // (an accepted rewrite whose rawText replacement missed, or a resume
+  // persisted before the sync fix) must still be scored — append any
+  // structured experience/project bullet whose normalized form is
+  // absent from rawText instead of grading only the stale text.
+  const normForScore = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
+  const rawNorm = normForScore(rawText);
+  const missingBullets = [...resume.experience, ...resume.projects]
+    .flatMap((e) => e.bullets)
+    .filter((b) => b && !rawNorm.includes(normForScore(b.replace(/^[•▪◦·\-*]\s*/, ""))));
+  const text = missingBullets.length ? `${rawText}\n${missingBullets.join("\n")}` : rawText;
   const lower = text.toLowerCase();
   const bullets = extractBullets(text);
   const keywords = extractKeywords(jobText || defaultJobCorpus(resume), text);
@@ -357,8 +369,8 @@ export function scoreResume(
   const verbScore = Math.min(10, Math.round((strong / 8) * 10));
 
   // 4. Contact info (10)
-  const hasEmail = /[\w.+-]+@[\w-]+\.[\w.]+/.test(text);
-  const hasPhone = /(\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/.test(text);
+  const hasEmail = /[\w.+-]+@[\w-]+\.[\w.]+/.test(text) || !!resume.email;
+  const hasPhone = hasPhoneInText(text) || !!resume.phone;
   const hasLocation = !!resume.location || /\b[A-Z][a-z]+,\s*[A-Z]{2}\b/.test(text);
   const hasLinkedIn = /linkedin\.com/i.test(text) || !!resume.linkedin;
   const contactScore = (hasEmail ? 4 : 0) + (hasPhone ? 3 : 0) + (hasLocation ? 2 : 0) + (hasLinkedIn ? 1 : 0);
@@ -918,7 +930,7 @@ export function atsSimulate(resume: StructuredResume): AtsSimulation {
     .trim();
 
   const email = text.match(/[\w.+-]+@[\w-]+\.[\w.]+/)?.[0] ?? "";
-  const phone = text.match(/(\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}/)?.[0] ?? "";
+  const phone = findPhone(text) || resume.phone || "";
   const linkedin = text.match(/(linkedin\.com\/[^\s)]+)/i)?.[0] ?? "";
   const bullets = extractBullets(text);
 

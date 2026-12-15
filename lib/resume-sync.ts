@@ -36,9 +36,32 @@ export function applyRewriteToResume(
   replacement: string
 ): StructuredResume {
   if (!original || original === replacement) return resume;
-  const rawText = resume.rawText.includes(original)
-    ? resume.rawText.split(original).join(replacement)
-    : resume.rawText;
+  let rawText = resume.rawText;
+  if (resume.rawText.includes(original)) {
+    rawText = resume.rawText.split(original).join(replacement);
+  } else {
+    // Exact inclusion missed: the AI echo routinely drifts from the
+    // pdf.js-extracted rawText in whitespace, quote style, or dashes,
+    // and rawText lines carry bullet markers the echo lacks. Retry at
+    // line level on the normalized form (normCmp) — find the line whose
+    // marker-stripped body normalizes to the original and swap it,
+    // preserving the line's bullet marker. Without this, the structure
+    // updates but Score keeps grading the old rawText.
+    const target = normCmp(original);
+    let swapped = false;
+    const lines = resume.rawText.split("\n").map((line) => {
+      if (swapped) return line;
+      const markerMatch = line.match(/^(\s*[•▪◦·\-*]\s+)/);
+      const marker = markerMatch ? markerMatch[1] : "";
+      const body = marker ? line.slice(marker.length) : line;
+      if (normCmp(body) === target) {
+        swapped = true;
+        return marker + replacement;
+      }
+      return line;
+    });
+    if (swapped) rawText = lines.join("\n");
+  }
   let matched = false;
   const mapExact = (b: string) => {
     if (b === original) { matched = true; return replacement; }
@@ -48,10 +71,11 @@ export function applyRewriteToResume(
   let projects = resume.projects.map((p) => ({ ...p, bullets: p.bullets.map(mapExact) }));
   if (!matched) {
     // RR-13: exact matching missed — retry on the normalized form before
-    // giving up on the mirror. The Score reads rawText (already updated
-    // by the caller's replacement), but Design/PDF/DOCX read the
-    // structure; an inexact AI echo (quote style, spacing, trailing
-    // period) must not leave the export showing the old bullet.
+    // giving up on the mirror. The Score reads rawText (updated above
+    // when the original was found there, exactly or by normalized line
+    // match), but Design/PDF/DOCX read the structure; an inexact AI echo
+    // (quote style, spacing, trailing period) must not leave the export
+    // showing the old bullet.
     const target = normCmp(original);
     const mapNorm = (b: string) => {
       if (normCmp(b) === target) { matched = true; return replacement; }
